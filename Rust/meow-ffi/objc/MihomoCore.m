@@ -11,6 +11,7 @@ extern int32_t bridge_get_dns_port(void);
 extern char *bridge_get_external_controller_addr(void);
 extern void bridge_stop_proxy(void);
 extern bool bridge_is_running(void);
+extern bool bridge_flush_network_state(void);
 extern int32_t bridge_validate_config(const char *yaml);
 extern void bridge_update_log_level(const char *level);
 extern int64_t bridge_get_upload_traffic(void);
@@ -79,6 +80,10 @@ void BridgeStopProxy(void) {
 
 BOOL BridgeIsRunning(void) {
     return bridge_is_running() ? YES : NO;
+}
+
+BOOL BridgeFlushNetworkState(void) {
+    return bridge_flush_network_state() ? YES : NO;
 }
 
 BOOL BridgeValidateConfig(NSString * _Nullable yamlContent, NSError * _Nullable * _Nullable error) {
