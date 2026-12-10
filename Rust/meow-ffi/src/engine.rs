@@ -16,7 +16,10 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -51,9 +54,15 @@ pub struct EngineState {
     pub socks_port: i32,
     pub dns_port: i32,
     pub controller_addr: String,
+    /// Cleared when a critical DNS/SOCKS listener exits unexpectedly.
+    health: Arc<AtomicBool>,
 }
 
 impl EngineState {
+    pub fn is_healthy(&self) -> bool {
+        self.health.load(Ordering::Acquire)
+    }
+
     /// Stop this generation: cancel every task on its runtime and wait
     /// (bounded) for the worker threads to drop them. Returns the tunnel —
     /// now quiescent, no relay or probe holds a clone any more — so the
@@ -107,8 +116,9 @@ pub fn build_runtime() -> anyhow::Result<Runtime> {
 ///   `0.0.0.0` listener (local-proxy mode: one port serves loopback + LAN).
 /// - DNS and the external controller stay loopback regardless of `allow-lan`.
 ///
-/// The LAN port is bind-checked up-front so an occupied port fails engine
-/// start with a clear error instead of a warning buried in the log.
+/// DNS and mixed listeners are bound eagerly before startup returns, so an
+/// occupied or invalid critical data-plane endpoint is a hard start failure
+/// rather than a warning from a detached task after the tunnel reports ready.
 pub async fn assemble(
     config_path: String,
     home: String,
@@ -165,7 +175,6 @@ pub async fn assemble(
         max_connections: 0,
     }];
     if allow_lan {
-        validate_lan_bind(&lan_bind, lan_proxy_port)?;
         if !lan_merged {
             config.listeners.named.push(NamedListener {
                 name: "mixed-lan".to_string(),
@@ -247,12 +256,64 @@ pub async fn assemble(
     let sniffer = Arc::new(SnifferRuntime::new(config.sniffer));
     let auth = config.auth;
 
-    // DNS UDP server (fake-ip pool and reverse mapping live inside the resolver).
+    // Bind every critical data-plane socket before returning startup success.
+    // This closes the old gap where a spawned listener could fail with
+    // EADDRINUSE after BridgeStartWithPorts had already told NetworkExtension
+    // that the tunnel was ready.
+    let health = Arc::new(AtomicBool::new(true));
+
+    let dns_server = DnsServer::new(resolver, dns_addr);
+    let bound_dns = dns_server
+        .bind()
+        .await
+        .map_err(|e| anyhow::anyhow!("DNS server bind {dns_addr}: {e}"))?;
+
+    let mut bound_listeners = Vec::with_capacity(config.listeners.named.len());
+    for nl in &config.listeners.named {
+        let ip: IpAddr = nl
+            .listen
+            .parse()
+            .map_err(|e| anyhow::anyhow!("listener '{}' bind '{}': {e}", nl.name, nl.listen))?;
+        let addr = SocketAddr::new(ip, nl.port);
+        let socket = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("listener '{}' bind {addr}: {e}", nl.name))?;
+        let listener = MixedListener::new(tunnel.clone(), addr, nl.name.clone())
+            .with_sniffer(Arc::clone(&sniffer))
+            .with_auth(Arc::clone(&auth))
+            .with_max_connections(nl.max_connections);
+        bound_listeners.push((nl.name.clone(), listener, socket));
+    }
+
+    // The pinned meow-api does not yet expose run_on(), so the controller
+    // cannot retain this pre-bound socket. Preflighting it while all mixed
+    // sockets are already held still catches deterministic port collisions
+    // before the engine is published as running.
+    let api_probe = tokio::net::TcpListener::bind(api_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("API server bind {api_addr}: {e}"))?;
+    drop(api_probe);
+
     {
-        let dns_server = DnsServer::new(resolver, dns_addr);
+        let health = Arc::clone(&health);
         tokio::spawn(async move {
-            if let Err(e) = dns_server.run().await {
-                error!("DNS server error: {e}");
+            let result = bound_dns.run().await;
+            health.store(false, Ordering::Release);
+            match result {
+                Ok(()) => error!("DNS server exited unexpectedly"),
+                Err(e) => error!("DNS server error: {e}"),
+            }
+        });
+    }
+
+    for (name, listener, socket) in bound_listeners {
+        let health = Arc::clone(&health);
+        tokio::spawn(async move {
+            let result = listener.run_on(socket).await;
+            health.store(false, Ordering::Release);
+            match result {
+                Ok(()) => error!("Listener '{name}' exited unexpectedly"),
+                Err(e) => error!("Listener '{name}' error: {e}"),
             }
         });
     }
@@ -280,24 +341,6 @@ pub async fn assemble(
         });
     }
 
-    // Mixed (SOCKS5 + HTTP) listener(s) — primary (+ optional LAN) forced above.
-    for nl in &config.listeners.named {
-        let ip: IpAddr = nl
-            .listen
-            .parse()
-            .map_err(|e| anyhow::anyhow!("listener '{}' bind '{}': {e}", nl.name, nl.listen))?;
-        let addr = SocketAddr::new(ip, nl.port);
-        let listener = MixedListener::new(tunnel.clone(), addr, nl.name.clone())
-            .with_sniffer(Arc::clone(&sniffer))
-            .with_auth(Arc::clone(&auth))
-            .with_max_connections(nl.max_connections);
-        tokio::spawn(async move {
-            if let Err(e) = listener.run().await {
-                error!("Listener error: {e}");
-            }
-        });
-    }
-
     info!(
         "meow engine started: socks={socks_port} dns={dns_port} controller={controller_addr} \
          allow_lan={allow_lan} lan_proxy={lan_proxy_port}"
@@ -308,6 +351,7 @@ pub async fn assemble(
         socks_port,
         dns_port,
         controller_addr,
+        health,
     })
 }
 
@@ -318,6 +362,7 @@ pub struct AssembledEngine {
     pub socks_port: i32,
     pub dns_port: i32,
     pub controller_addr: String,
+    health: Arc<AtomicBool>,
 }
 
 impl AssembledEngine {
@@ -329,6 +374,7 @@ impl AssembledEngine {
             socks_port: self.socks_port,
             dns_port: self.dns_port,
             controller_addr: self.controller_addr,
+            health: self.health,
         }
     }
 }
@@ -345,24 +391,6 @@ fn lan_bind_address(allow_lan: bool, bind_address: &str) -> String {
         "" | "*" | "127.0.0.1" | "::1" => "0.0.0.0".to_string(),
         other => other.to_string(),
     }
-}
-
-/// Validate the LAN proxy port and bind-check it up-front.
-///
-/// The listener itself binds later inside a spawned task where a failure
-/// only reaches the log, so an occupied port is caught here with a test
-/// bind (bound then immediately dropped — the small TOCTOU window mirrors
-/// the app-side `EphemeralPort` picker and is acceptable).
-fn validate_lan_bind(bind: &str, lan_proxy_port: u16) -> anyhow::Result<()> {
-    if lan_proxy_port == 0 {
-        anyhow::bail!("allow-lan requires a non-zero mixed-port");
-    }
-    let ip: IpAddr = bind
-        .parse()
-        .map_err(|e| anyhow::anyhow!("allow-lan bind-address '{bind}': {e}"))?;
-    std::net::TcpListener::bind(SocketAddr::new(ip, lan_proxy_port))
-        .map_err(|e| anyhow::anyhow!("LAN proxy port {lan_proxy_port} unavailable: {e}"))?;
-    Ok(())
 }
 
 /// Load a config with geodata paths pinned to the bridge home dir.
