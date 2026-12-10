@@ -488,6 +488,13 @@ async fn load_config_pinned(config_path: &str, home: &str) -> anyhow::Result<meo
     let pinned = crate::geodata::pin_geodata_paths(&original, home);
     let raw = meow_config::parse_raw_yaml(&pinned)?;
 
+    // A Network Extension cannot wait for a remote subscription before its
+    // own tunnel exists. v0.31 added this policy specifically for mobile/VPN
+    // embedders: startup consumes any usable cache immediately, registers an
+    // empty provider otherwise, and the supervisors below fetch/repopulate it
+    // after routing is live.
+    meow_config::set_provider_fetch_deadline(Some(Duration::ZERO));
+
     // meow-app installs these process-wide dial policies BEFORE build_config:
     // provider/geodata/ECH fetches may dial while the config is being built,
     // so installing them afterwards would miss the first network activity.
