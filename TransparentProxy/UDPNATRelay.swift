@@ -165,7 +165,7 @@ final class UDPNATRelay {
                     "UDPNATRelay: sendto (v4) failed: \(sendErrno)"
                 )
             }
-            return sent >= 0
+            return true
         }
 
         var destAddr6 = sockaddr_in6()
@@ -212,7 +212,7 @@ final class UDPNATRelay {
                 "UDPNATRelay: sendto (v6) failed: \(sendErrno)"
             )
         }
-        return sent >= 0
+        return true
     }
 
     /// Start the GCD read sources (IPv4 and, if available, IPv6) to receive
