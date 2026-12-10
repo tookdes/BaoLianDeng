@@ -494,6 +494,19 @@ pub extern "C" fn bridge_is_running() -> bool {
 }
 
 #[no_mangle]
+pub extern "C" fn bridge_flush_network_state() -> bool {
+    guard(false, || {
+        let engine = ENGINE.lock();
+        let Some(state) = engine.as_ref() else {
+            set_error("proxy is not running");
+            return false;
+        };
+        state.flush_network_state();
+        true
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn bridge_get_socks_port() -> i32 {
     guard(0, || {
         ENGINE.lock().as_ref().map(|s| s.socks_port).unwrap_or(0)
@@ -552,7 +565,7 @@ pub extern "C" fn bridge_version() -> *const c_char {
     // meow crate version at the pinned rev; cosmetic (Swift never parses it).
     match catch_unwind(AssertUnwindSafe(|| {
         VERSION
-            .get_or_init(|| CString::new("meow-rs 0.21.2").unwrap())
+            .get_or_init(|| CString::new("meow-rs 0.31.0").unwrap())
             .as_ptr()
     })) {
         Ok(ptr) => ptr,
