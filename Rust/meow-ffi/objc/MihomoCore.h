@@ -18,6 +18,9 @@ FOUNDATION_EXPORT BOOL BridgeTrimLogFile(int32_t maxLines, NSError * _Nullable *
 FOUNDATION_EXPORT BOOL BridgeStartWithPorts(int32_t socksPort, int32_t dnsPort, NSString * _Nonnull controllerAddr, NSString * _Nullable secret, NSError * _Nullable * _Nullable error);
 FOUNDATION_EXPORT void BridgeStopProxy(void);
 FOUNDATION_EXPORT BOOL BridgeIsRunning(void);
+/// Flush sockets/sessions tied to the previous physical network path using
+/// meow-rs 0.31's native recovery primitive. Returns NO when no engine runs.
+FOUNDATION_EXPORT BOOL BridgeFlushNetworkState(void);
 
 /// Returns 0 if the proxy is not running.
 FOUNDATION_EXPORT int32_t BridgeGetSocksPort(void);
