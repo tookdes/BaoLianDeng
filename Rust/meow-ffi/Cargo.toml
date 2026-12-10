@@ -20,6 +20,9 @@ meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66
 meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false, features = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "dns-encrypted"] }
 meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false, features = ["encrypted", "doh-h2", "dns-server"] }
 meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527" }
+# Direct dependency only for process-wide health/probe policy; protocol
+# features are unified from meow-config above.
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false }
 meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false, features = ["listener-mixed"] }
 # BaoLianDeng serves only the loopback plain-TCP controller; do not pull the
 # optional API TLS endpoint into the Network Extension.
