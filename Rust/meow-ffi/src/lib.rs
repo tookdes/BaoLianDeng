@@ -481,7 +481,16 @@ pub extern "C" fn bridge_stop_proxy() {
 
 #[no_mangle]
 pub extern "C" fn bridge_is_running() -> bool {
-    guard(false, || ENGINE.lock().is_some())
+    // "Running" means the engine object exists AND its critical data-plane
+    // listeners are alive. Previously this only checked Option::is_some(),
+    // so a dead DNS/SOCKS task left NetworkExtension reporting a healthy
+    // tunnel indefinitely.
+    guard(false, || {
+        ENGINE
+            .lock()
+            .as_ref()
+            .is_some_and(EngineState::is_healthy)
+    })
 }
 
 #[no_mangle]
