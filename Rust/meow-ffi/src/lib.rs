@@ -437,10 +437,14 @@ pub unsafe extern "C" fn bridge_validate_config(yaml: *const c_char) -> i32 {
                 return -1;
             }
         };
-        let validation_home = HOME_DIR.lock().clone().map(std::path::PathBuf::from);
+        let validation_home = HOME_DIR
+            .lock()
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         if let Err(e) = meow_config::validate_rule_admission_candidate(
             &raw,
-            validation_home.as_deref(),
+            Some(validation_home.as_path()),
         ) {
             set_error(e.to_string());
             return -1;
