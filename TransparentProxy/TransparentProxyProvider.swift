@@ -188,6 +188,9 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        // Block any already-queued recovery before teardown is enqueued on
+        // engineQueue. This closes the small stop-vs-restart race.
+        proxyStopping = true
         diagnosticTimer?.cancel()
         diagnosticTimer = nil
         logTrimTimer?.cancel()
