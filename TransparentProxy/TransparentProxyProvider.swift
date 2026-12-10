@@ -15,7 +15,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     private var diagnosticTimer: DispatchSourceTimer?
     private var logTrimTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
-    private var pathRestartWorkItem: DispatchWorkItem?
+    private var pathRecoveryWorkItem: DispatchWorkItem?
     private var pathMonitorPrimed = false
     private var slept = false
     private var proxyStopping = false
@@ -222,8 +222,8 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     override func wake() {
         guard slept else { return }
         slept = false
-        log("NetworkExtension woke; scheduling engine refresh")
-        scheduleEngineRestart(reason: "wake")
+        log("NetworkExtension woke; scheduling network-state recovery")
+        scheduleNetworkRecovery(reason: "wake")
     }
 
     // MARK: - Flow Handling
@@ -824,7 +824,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                 "DIAG: running=\(running) upload=\(upload) download=\(download)"
             )
             if self.proxyStarted && !running {
-                self.scheduleEngineRestart(reason: "data-plane health check failed")
+                self.restartEngine(reason: "data-plane health check failed")
             }
         }
         timer.resume()
@@ -868,14 +868,44 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         }
     }
 
-    private func scheduleEngineRestart(reason: String) {
+    /// Network-path changes do not need a full engine teardown on meow-rs
+    /// 0.31. Flush the kernel's cached sessions/DNS pools/TCP+UDP state first;
+    /// a hard listener-health failure still falls back to restartEngine().
+    private func recoverNetworkState(reason: String) {
+        engineQueue.async { [weak self] in
+            guard let self = self,
+                  self.proxyStarted,
+                  !self.proxyStopping,
+                  !self.engineRestarting
+            else { return }
+
+            self.engineRestarting = true
+            self.log("ENGINE-RECOVERY: flushing network state after \(reason)")
+
+            let flushed = BridgeFlushNetworkState()
+            let healthy = BridgeIsRunning()
+            self.engineRestarting = false
+
+            if flushed && healthy {
+                self.log("ENGINE-RECOVERY: network-state flush succeeded")
+                return
+            }
+
+            self.log(
+                "ENGINE-RECOVERY: flush incomplete (flushed=\(flushed) healthy=\(healthy)); restarting engine"
+            )
+            self.restartEngine(reason: reason)
+        }
+    }
+
+    private func scheduleNetworkRecovery(reason: String) {
         pathQueue.async { [weak self] in
             guard let self = self else { return }
-            self.pathRestartWorkItem?.cancel()
+            self.pathRecoveryWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                self?.restartEngine(reason: reason)
+                self?.recoverNetworkState(reason: reason)
             }
-            self.pathRestartWorkItem = work
+            self.pathRecoveryWorkItem = work
             self.pathQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
         }
     }
@@ -896,7 +926,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
 
             self.log("PATH: changed status=\(path.status)")
             if path.status == .satisfied {
-                self.scheduleEngineRestart(reason: "underlying network path changed")
+                self.scheduleNetworkRecovery(reason: "underlying network path changed")
             }
         }
         pathMonitor = monitor
@@ -904,8 +934,8 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     private func stopPathMonitoring() {
-        pathRestartWorkItem?.cancel()
-        pathRestartWorkItem = nil
+        pathRecoveryWorkItem?.cancel()
+        pathRecoveryWorkItem = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         pathMonitorPrimed = false

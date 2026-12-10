@@ -282,49 +282,139 @@ fn undefined_rule_target(
 /// group/rule validation stays as strict as before.
 fn strip_providers_for_validation(yaml: &str) -> Option<(String, HashSet<String>)> {
     let mut doc: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
-    // Expand `<<: *anchor` merge keys so `name:`/`use:` supplied via anchors
-    // (common in airport configs) are visible below. load_config_from_str
-    // applies the same expansion, so re-serializing the expanded form is
-    // semantically identical.
+    // Expand merge keys first: airport configs commonly put `type` / `use`
+    // behind anchors, and the validation copy must see the same structure as
+    // meow-config's YAML loader.
     doc.apply_merge().ok()?;
     let map = doc.as_mapping_mut()?;
 
-    let mut provider_names: HashSet<String> = HashSet::new();
-    for key in ["proxy-providers", "rule-providers"] {
-        if let Some(section) = map.remove(key) {
-            if let Some(m) = section.as_mapping() {
-                provider_names.extend(m.keys().filter_map(|k| k.as_str().map(str::to_string)));
-            }
+    // Proxy providers have no inline vehicle. Remove them from the offline
+    // validation copy, but remember their names so groups that legitimately
+    // depend on them can be kept structurally alive without a network fetch.
+    let mut proxy_provider_names: HashSet<String> = HashSet::new();
+    if let Some(section) = map.remove("proxy-providers") {
+        if let Some(m) = section.as_mapping() {
+            proxy_provider_names.extend(
+                m.keys().filter_map(|k| k.as_str().map(str::to_string))
+            );
         }
     }
-    if provider_names.is_empty() {
-        return Some((yaml.to_string(), HashSet::new()));
+
+    // RULE-SET references are strict by default in meow-rs 0.31. Instead of
+    // deleting rule-provider declarations (which would create false dangling
+    // references), replace each provider only in this validation copy with an
+    // empty inline provider of the same behaviour. The original document is
+    // separately passed through validate_rule_admission_candidate below, so
+    // malformed local provider payloads/paths still fail correctly.
+    if let Some(section) = map
+        .get_mut("rule-providers")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+    {
+        for (_name, value) in section.iter_mut() {
+            let Some(original) = value.as_mapping() else { continue };
+            let behavior = original
+                .get("behavior")
+                .cloned()
+                .unwrap_or_else(|| serde_yaml::Value::String("classical".to_string()));
+            let mut placeholder = serde_yaml::Mapping::new();
+            placeholder.insert(
+                serde_yaml::Value::String("type".to_string()),
+                serde_yaml::Value::String("inline".to_string()),
+            );
+            placeholder.insert(
+                serde_yaml::Value::String("behavior".to_string()),
+                behavior,
+            );
+            placeholder.insert(
+                serde_yaml::Value::String("payload".to_string()),
+                serde_yaml::Value::Sequence(Vec::new()),
+            );
+            *value = serde_yaml::Value::Mapping(placeholder);
+        }
     }
 
     let mut provider_backed_groups: HashSet<String> = HashSet::new();
-    if let Some(groups) = map.get("proxy-groups").and_then(|v| v.as_sequence()) {
-        for g in groups {
-            let uses_stripped = g
+    if let Some(groups) = map
+        .get_mut("proxy-groups")
+        .and_then(serde_yaml::Value::as_sequence_mut)
+    {
+        for group in groups {
+            let Some(g) = group.as_mapping_mut() else { continue };
+
+            let uses_known_provider = g
                 .get("use")
-                .and_then(|u| u.as_sequence())
+                .and_then(serde_yaml::Value::as_sequence)
                 .is_some_and(|uses| {
                     uses.iter()
-                        .filter_map(|u| u.as_str())
-                        .any(|u| provider_names.contains(u))
-                })
-                || g.get("include-all")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-            if uses_stripped {
-                if let Some(name) = g.get("name").and_then(|n| n.as_str()) {
-                    provider_backed_groups.insert(name.to_string());
+                        .filter_map(serde_yaml::Value::as_str)
+                        .any(|name| proxy_provider_names.contains(name))
+                });
+            let includes_providers = !proxy_provider_names.is_empty()
+                && (g
+                    .get("include-all")
+                    .and_then(serde_yaml::Value::as_bool)
+                    .unwrap_or(false)
+                    || g
+                        .get("include-all-providers")
+                        .and_then(serde_yaml::Value::as_bool)
+                        .unwrap_or(false));
+
+            if !(uses_known_provider || includes_providers) {
+                continue;
+            }
+
+            if let Some(name) = g.get("name").and_then(serde_yaml::Value::as_str) {
+                provider_backed_groups.insert(name.to_string());
+            }
+
+            // Remove only references to providers that existed in the real
+            // document. Unknown provider names remain, so a genuinely broken
+            // `use: [nonexistent]` still fails validation.
+            if let Some(uses) = g
+                .get_mut("use")
+                .and_then(serde_yaml::Value::as_sequence_mut)
+            {
+                uses.retain(|item| {
+                    item.as_str()
+                        .is_none_or(|name| !proxy_provider_names.contains(name))
+                });
+                if uses.is_empty() {
+                    g.remove("use");
+                }
+            }
+            g.insert(
+                serde_yaml::Value::String("include-all".to_string()),
+                serde_yaml::Value::Bool(false),
+            );
+            g.insert(
+                serde_yaml::Value::String("include-all-providers".to_string()),
+                serde_yaml::Value::Bool(false),
+            );
+
+            // A provider-only selector/url-test would otherwise become an
+            // empty group and disappear from the built route map. DIRECT is a
+            // validation-only stand-in; provider_backed_groups below tells the
+            // undefined-target check that the real group is provider-owned.
+            let proxies_key = serde_yaml::Value::String("proxies".to_string());
+            if !g.contains_key(&proxies_key) {
+                g.insert(
+                    proxies_key.clone(),
+                    serde_yaml::Value::Sequence(Vec::new()),
+                );
+            }
+            if let Some(items) = g
+                .get_mut(&proxies_key)
+                .and_then(serde_yaml::Value::as_sequence_mut)
+            {
+                if items.is_empty() {
+                    items.push(serde_yaml::Value::String("DIRECT".to_string()));
                 }
             }
         }
     }
 
-    let stripped = serde_yaml::to_string(&doc).ok()?;
-    Some((stripped, provider_backed_groups))
+    let sanitized = serde_yaml::to_string(&doc).ok()?;
+    Some((sanitized, provider_backed_groups))
 }
 
 #[no_mangle]
@@ -342,9 +432,33 @@ pub unsafe extern "C" fn bridge_validate_config(yaml: *const c_char) -> i32 {
             Some(home) => geodata::pin_geodata_paths(&y, home),
             None => y.clone(),
         };
-        // Validate offline: never let provider HTTP fetches block validation.
-        // If stripping fails (e.g. the YAML doesn't even parse), validate the
-        // original text so load_config_from_str reports the real error.
+        // First apply v0.31's real local rule-admission policy to the original
+        // document. This is network-free and preserves the new default-strict
+        // semantics for malformed rules/sub-rules and local rule-provider
+        // payloads even though the second pass below sanitizes remote providers.
+        let raw = match meow_config::parse_raw_yaml(&pinned) {
+            Ok(raw) => raw,
+            Err(e) => {
+                set_error(e.to_string());
+                return -1;
+            }
+        };
+        let validation_home = HOME_DIR
+            .lock()
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        if let Err(e) = meow_config::validate_rule_admission_candidate(
+            &raw,
+            Some(validation_home.as_path()),
+        ) {
+            set_error(e.to_string());
+            return -1;
+        }
+
+        // Second pass checks the rest of the config without opening the
+        // network. Remote rule providers become same-name empty inline
+        // providers; remote proxy providers are removed only from this copy.
         let (to_validate, provider_groups) = strip_providers_for_validation(&pinned)
             .unwrap_or_else(|| (pinned.clone(), HashSet::new()));
         match runtime().block_on(meow_config::load_config_from_str(&to_validate)) {
@@ -494,6 +608,19 @@ pub extern "C" fn bridge_is_running() -> bool {
 }
 
 #[no_mangle]
+pub extern "C" fn bridge_flush_network_state() -> bool {
+    guard(false, || {
+        let engine = ENGINE.lock();
+        let Some(state) = engine.as_ref() else {
+            set_error("proxy is not running");
+            return false;
+        };
+        state.flush_network_state();
+        true
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn bridge_get_socks_port() -> i32 {
     guard(0, || {
         ENGINE.lock().as_ref().map(|s| s.socks_port).unwrap_or(0)
@@ -552,7 +679,7 @@ pub extern "C" fn bridge_version() -> *const c_char {
     // meow crate version at the pinned rev; cosmetic (Swift never parses it).
     match catch_unwind(AssertUnwindSafe(|| {
         VERSION
-            .get_or_init(|| CString::new("meow-rs 0.21.2").unwrap())
+            .get_or_init(|| CString::new("meow-rs 0.31.0").unwrap())
             .as_ptr()
     })) {
         Ok(ptr) => ptr,
@@ -851,7 +978,7 @@ rules:
         assert!(!v.is_empty());
         assert!(v.contains("meow-rs"), "version was: {v}");
         assert!(
-            v.contains("0.21.2"),
+            v.contains("0.31.0"),
             "expected pinned meow-rs workspace version 0.21.2, got: {v}"
         );
     }

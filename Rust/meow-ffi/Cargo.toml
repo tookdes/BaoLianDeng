@@ -1,8 +1,8 @@
 [package]
 name = "meow-ffi"
-version = "0.21.2"
+version = "0.31.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT"
 description = "C FFI bridge embedding the meow-rs proxy kernel for BaoLianDeng."
 publish = false
@@ -12,27 +12,21 @@ name = "meow_ffi"
 crate-type = ["staticlib"]
 
 [dependencies]
-# meow-rs kernel crates, pinned to main at a663364 (XHTTP transport, BoringSSL-only TLS, meow-rs/meow-rs#512).
-# Protocol features mirror meow-app's `full` protocol set, INCLUDING
-# `ech-tls-tunnel` (pulls rustls/aws_lc_rs via meow-transport's `ech` feature —
-# aws-lc-sys builds fine for both darwin arches) and `boring-tls`, which is
-# what makes `client-fingerprint:` (uTLS Client Hello spoofing) actually take
-# effect; without it meow-transport parses the key, warns once, and falls back
-# to a plain rustls Client Hello. boring-sys vendors BoringSSL and builds it
-# with cmake per arch — both darwin arches compile, so the universal lipo
-# still works (see Makefile). `mux` is sing-mux multiplexing (`smux:` on an
-# outbound); it is part of meow-app's `full` set, so it is listed here too.
-meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee" }
-meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee", default-features = false, features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "boring-tls"] }
-meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee" }
-meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee" }
-meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee", default-features = false, features = ["listener-mixed"] }
-meow-api = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee" }
-# meow-app is pulled in ONLY for its `health_check` lib helpers (url-test /
-# fallback group probing). default-features = false drops its `full` bundle;
-# protocol features (including boring-tls) come from meow-config above and
-# unify onto the shared crate instances.
-meow-app = { git = "https://github.com/meow-rs/meow-rs.git", rev = "a663364469b3b7dc2b46d2e0f4530e50a54108ee", default-features = false }
+# meow-rs kernel crates, pinned to the v0.31.0 release commit.
+# Keep the embedded protocol surface close to the previous build, but opt in
+# to the features that were split out upstream since 0.21.x. In particular,
+# encrypted DNS must be explicit when meow-config defaults are disabled.
+meow-common = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527" }
+meow-config = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false, features = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "dns-encrypted"] }
+meow-dns = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false, features = ["encrypted", "doh-h2", "dns-server"] }
+meow-tunnel = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527" }
+# Direct dependency only for process-wide health/probe policy; protocol
+# features are unified from meow-config above.
+meow-proxy = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false }
+meow-listener = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false, features = ["listener-mixed"] }
+# BaoLianDeng serves only the loopback plain-TCP controller; do not pull the
+# optional API TLS endpoint into the Network Extension.
+meow-api = { git = "https://github.com/meow-rs/meow-rs.git", rev = "34809ac66b6e8e4c1da69d67c407651b6a68b527", default-features = false }
 
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 parking_lot = "0.12"
