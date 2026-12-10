@@ -30,7 +30,7 @@ use meow_config::proxy_provider::ProxyProvider;
 use meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor;
 use meow_config::rule_provider::RuleProvider;
 use meow_config::rule_provider_refresh::RefreshSupervisor as RuleProviderRefreshSupervisor;
-use meow_config::{load_config, ListenerSpec, NamedListener};
+use meow_config::{ListenerSpec, NamedListener};
 use meow_dns::DnsServer;
 use meow_listener::{MixedListener, SnifferRuntime};
 use meow_tunnel::{TrackedTcp, Tunnel};
@@ -486,14 +486,28 @@ fn lan_bind_address(allow_lan: bool, bind_address: &str) -> String {
 async fn load_config_pinned(config_path: &str, home: &str) -> anyhow::Result<meow_config::Config> {
     let original = tokio::fs::read_to_string(config_path).await?;
     let pinned = crate::geodata::pin_geodata_paths(&original, home);
-    if pinned == original {
-        return load_config(config_path).await;
-    }
-    let tmp = format!("{home}/.meow-ffi-active.yaml");
-    tokio::fs::write(&tmp, &pinned).await?;
-    let loaded = load_config(&tmp).await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    loaded
+    let raw = meow_config::parse_raw_yaml(&pinned)?;
+
+    // meow-app installs these process-wide dial policies BEFORE build_config:
+    // provider/geodata/ECH fetches may dial while the config is being built,
+    // so installing them afterwards would miss the first network activity.
+    meow_common::set_global_interface_name(raw.interface_name.as_deref());
+    meow_common::dial::set_tcp_concurrent(meow_config::effective_tcp_concurrent(
+        raw.tcp_concurrent,
+    ));
+    meow_common::set_outbound_tcp_keepalive(
+        meow_config::resolve_outbound_tcp_keepalive(&raw)?,
+    );
+
+    // Preserve the on-disk config's cache/provider containment root even when
+    // geodata path pinning changed the YAML in memory. This replaces the old
+    // temporary-file reload and uses v0.31's public raw/build split directly.
+    let cache_dir = meow_config::resource_cache_dir_for_config_path(config_path);
+    let config = meow_config::build_config(raw, Some(cache_dir.as_path())).await?;
+
+    // Health checks and API delay probes read this process-global policy.
+    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
+    Ok(config)
 }
 
 /// Older app builds PUT their guessed GLOBAL target into the engine cache.
