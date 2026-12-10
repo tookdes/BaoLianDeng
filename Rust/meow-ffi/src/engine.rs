@@ -24,13 +24,16 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use meow_api::log_stream::LogMessage;
+use meow_api::routes::DnsServerHandle;
 use meow_api::ApiServer;
 use meow_config::proxy_provider::ProxyProvider;
+use meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor;
 use meow_config::rule_provider::RuleProvider;
+use meow_config::rule_provider_refresh::RefreshSupervisor as RuleProviderRefreshSupervisor;
 use meow_config::{load_config, ListenerSpec, NamedListener};
 use meow_dns::DnsServer;
 use meow_listener::{MixedListener, SnifferRuntime};
-use meow_tunnel::Tunnel;
+use meow_tunnel::{TrackedTcp, Tunnel};
 use parking_lot::RwLock;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
@@ -65,26 +68,51 @@ pub struct EngineState {
     pub socks_port: i32,
     pub dns_port: i32,
     pub controller_addr: String,
-    /// Cleared when a critical DNS/SOCKS listener exits unexpectedly.
-    health: Arc<AtomicBool>,
+    /// Mixed/SOCKS listeners are not owned by meow's API mutation layer, so
+    /// their unexpected exit is a hard data-plane health failure.
+    listener_health: Arc<AtomicBool>,
+    /// Shared with the controller. A DNS hot-rebind replaces the handle in
+    /// this slot, so health checks always inspect the CURRENT DNS task.
+    dns_server: Arc<RwLock<Option<DnsServerHandle>>>,
+    /// Keep provider members reachable for network-change session flushing,
+    /// including members not currently selected by a route/group.
+    proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>>,
 }
 
 impl EngineState {
     pub fn is_healthy(&self) -> bool {
-        self.health.load(Ordering::Acquire)
+        if !self.listener_health.load(Ordering::Acquire) {
+            return false;
+        }
+        self.dns_server
+            .read()
+            .as_ref()
+            .is_some_and(|server| !server.task.is_finished())
+    }
+
+    /// Reset every socket/session that may have been tied to the previous
+    /// physical network path without rebuilding the whole engine. This is the
+    /// v0.31 kernel's native recovery primitive: cached mux/AnyTLS/Hysteria2
+    /// sessions, DNS pools, tracked TCP and UDP NAT state are all flushed.
+    pub fn flush_network_state(&self) {
+        let mut extra_roots = Vec::new();
+        for provider in self.proxy_providers.iter() {
+            extra_roots.extend(provider.value().slot.read().iter().cloned());
+        }
+        let flush = self.tunnel.flush_for_outbound_interface_change(
+            TrackedTcp::Cancel,
+            extra_roots,
+        );
+        info!(
+            "network-state flush: tcp={} udp={} dns={} adapters={}",
+            flush.tcp, flush.udp, flush.dns, flush.adapters
+        );
     }
 
     /// Stop this generation: cancel every task on its runtime and wait
     /// (bounded) for the worker threads to drop them. Returns the tunnel —
     /// now quiescent, no relay or probe holds a clone any more — so the
-    /// caller can take its final traffic snapshot before dropping it (which
-    /// releases the statistics / NAT table / proxies with it).
-    ///
-    /// Waiting for a runtime from inside another runtime's context would
-    /// panic (tokio forbids blocking there). The bridge's C entry points are
-    /// always called from Swift's own threads, so that never happens in the
-    /// app; the guard just keeps a misuse from turning into a panic that
-    /// leaks the generation.
+    /// caller can take its final traffic snapshot before dropping it.
     pub fn shutdown(self) -> Tunnel {
         let EngineState {
             tunnel, runtime, ..
@@ -147,10 +175,6 @@ pub async fn assemble(
     let parsed_api_addr: SocketAddr = controller_addr
         .parse()
         .map_err(|e| anyhow::anyhow!("controller_addr '{controller_addr}': {e}"))?;
-    // Defense-in-depth: a compromised/buggy caller must never be able to bind
-    // the (possibly unauthenticated) controller API to a non-loopback address
-    // and expose it to the LAN. Force the IP to loopback while preserving the
-    // caller-supplied port.
     let api_addr = if parsed_api_addr.ip().is_loopback() {
         parsed_api_addr
     } else {
@@ -161,9 +185,8 @@ pub async fn assemble(
         )
     };
 
-    // Clash-compatible allow-lan: read before we overwrite listeners.
-    // meow defaults bind-address to 127.0.0.1 even when allow-lan is true;
-    // treat that (and Clash's `*`) as "all interfaces".
+    // Clash-compatible allow-lan. BaoLianDeng always owns one private
+    // loopback mixed endpoint; allow-lan optionally adds/merges a LAN bind.
     let allow_lan = config.general.allow_lan;
     let lan_bind = lan_bind_address(allow_lan, &config.general.bind_address);
     let yaml_mixed = config.listeners.mixed_port.filter(|&p| p > 0);
@@ -184,34 +207,41 @@ pub async fn assemble(
             "127.0.0.1".to_string()
         },
         max_connections: 0,
+        route_override: None,
+        routing_mark: None,
     }];
-    if allow_lan {
-        if !lan_merged {
-            config.listeners.named.push(NamedListener {
-                name: "mixed-lan".to_string(),
-                spec: ListenerSpec::Mixed,
-                port: lan_proxy_port,
-                listen: lan_bind.clone(),
-                max_connections: 0,
-            });
-        }
+    if allow_lan && !lan_merged {
+        config.listeners.named.push(NamedListener {
+            name: "mixed-lan".to_string(),
+            spec: ListenerSpec::Mixed,
+            port: lan_proxy_port,
+            listen: lan_bind.clone(),
+            max_connections: 0,
+            route_override: None,
+            routing_mark: None,
+        });
     }
     config.listeners.mixed_port = Some(socks_addr.port());
     config.listeners.socks_port = None;
     config.listeners.http_port = None;
     config.listeners.tproxy_port = None;
     config.dns.listen_addr = Some(dns_addr);
+
+    // The embedder exposes only its private loopback HTTP controller.
     config.api.external_controller = Some(api_addr);
+    config.api.external_controller_tls = None;
+    config.api.external_controller_unix = None;
+    config.api.external_controller_pipe = None;
     config.api.secret = if secret.is_empty() {
         None
     } else {
         Some(secret)
     };
 
-    // Shared state, mirroring meow_app::run().
+    // Shared runtime state mirroring the v0.31 meow-app startup wiring.
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
     let health_specs =
-        meow_app::health_check::extract_specs(config.raw.proxy_groups.as_deref().unwrap_or(&[]));
+        meow_config::extract_health_check_specs(config.raw.proxy_groups.as_deref().unwrap_or(&[]));
 
     let proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>> = {
         let map = DashMap::new();
@@ -223,25 +253,22 @@ pub async fn assemble(
     let rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>> =
         Arc::new(RwLock::new(config.rule_providers));
 
+    let rule_provider_refresh = Arc::new(RuleProviderRefreshSupervisor::default());
+    rule_provider_refresh.reconcile(&rule_providers);
+    let proxy_provider_refresh = Arc::new(ProxyProviderRefreshSupervisor::default());
+    proxy_provider_refresh.reconcile(&proxy_providers, config.raw.proxy_providers.as_ref());
+    config.dropped_providers.record();
+
     let named_for_api = config.listeners.named.clone();
     let secret_for_api = config.api.secret.clone();
+    let cors_for_api = config.api.cors.clone();
     let external_ui = config.api.external_ui.clone();
     let resolver = Arc::clone(&config.dns.resolver);
+    let tcp_keepalive = config.listeners.tcp_keepalive.clone();
+    let lan_acl = Arc::clone(&config.listeners.lan_acl);
 
-    // Install the configured resolver as the global host-resolver hook that
-    // `meow_common::connect_tcp_host` consults, so a proxy node's own
-    // `server:` hostname resolves through the `dns:` section rather than
-    // libc `getaddrinfo`. `meow_app::run()` does this for the `meow` binary;
-    // this crate assembles the engine itself, so it has to install the hook
-    // itself too. `dns.proxy-server-nameserver`, when set, takes over
-    // exclusively for these lookups (mihomo `ProxyServerHostResolver`).
-    //
-    // Gated on `dns.enable` exactly as `meow_app::run()` gates it: with DNS
-    // off, `config.dns.resolver` is a stub pointing at a hard-coded upstream
-    // and forcing every proxy dial through it would be worse than the OS
-    // resolver. The app's `sanitizeConfig()` forces `enable: true`, so the
-    // hook is installed in practice; the else-branch keeps a start with DNS
-    // somehow disabled from inheriting a previous run's hook.
+    // Proxy-server hostname resolution must use the config's DNS view rather
+    // than libc getaddrinfo. BaoLianDeng's sanitizer enables DNS in practice.
     if config.dns.enabled {
         meow_common::set_host_resolver(Arc::new(
             meow_dns::ResolverHostHook::new_with_proxy_resolver(
@@ -253,31 +280,50 @@ pub async fn assemble(
         meow_common::clear_host_resolver();
     }
 
-    // Core routing engine.
-    let tunnel = Tunnel::new(Arc::clone(&config.dns.resolver));
+    // v0.31 routing/state wiring. Sharing the resolver slot is important:
+    // DNS hot reloads and type:dns/provider nodes must all observe one live
+    // resolver generation.
+    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    tunnel.set_selection_backing(Arc::clone(&config.selection));
+    tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
+    tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_mode(config.general.mode);
-    tunnel.update_rules(config.rules);
-    tunnel.update_proxies(config.proxies);
+    tunnel.set_connection_notes(config.general.connection_notes);
+    tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    tunnel.set_process_lookup_mode(config.general.find_process_mode);
+    tunnel.update_routing(
+        config.proxies,
+        config.rules,
+        config.sub_rules,
+        config.dialer_registry,
+    );
     tunnel.spawn_background_tasks();
-    if !health_specs.is_empty() {
-        info!("Starting health checks for {} group(s)", health_specs.len());
-        meow_app::health_check::spawn_health_checks(&tunnel, health_specs);
+
+    if let Some(cell) = &config.dns.respect_rules_cell {
+        meow_tunnel::rules_dialer::publish(
+            cell,
+            &tunnel,
+            config.dns.respect_rules_bootstrap.clone(),
+        );
     }
+    tunnel.reconcile_health_checks(&health_specs);
+
+    // Any provider the bounded startup loader deferred can now resolve its
+    // dialer-proxy names against the installed route table.
+    meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
     let sniffer = Arc::new(SnifferRuntime::new(config.sniffer));
     let auth = config.auth;
 
-    // Bind every critical data-plane socket before returning startup success.
-    // This closes the old gap where a spawned listener could fail with
-    // EADDRINUSE after BridgeStartWithPorts had already told NetworkExtension
-    // that the tunnel was ready.
-    let health = Arc::new(AtomicBool::new(true));
-
+    // Bind ALL critical endpoints before any serve task is spawned. Startup
+    // therefore cannot report success with a missing DNS/SOCKS/API listener.
     let dns_server = DnsServer::new(resolver, dns_addr);
     let bound_dns = dns_server
         .bind()
         .await
         .map_err(|e| anyhow::anyhow!("DNS server bind {dns_addr}: {e}"))?;
+    let dns_slot = dns_server.resolver_slot();
+    let dns_socket = bound_dns.socket_weak();
 
     let mut bound_listeners = Vec::with_capacity(config.listeners.named.len());
     for nl in &config.listeners.named {
@@ -292,33 +338,39 @@ pub async fn assemble(
         let listener = MixedListener::new(tunnel.clone(), addr, nl.name.clone())
             .with_sniffer(Arc::clone(&sniffer))
             .with_auth(Arc::clone(&auth))
-            .with_max_connections(nl.max_connections);
+            .with_max_connections(nl.max_connections)
+            .with_tcp_keepalive(tcp_keepalive.clone())
+            .with_lan_acl(Arc::clone(&lan_acl))
+            .with_route_override(nl.route_override.clone())
+            .with_routing_mark(nl.routing_mark);
         bound_listeners.push((nl.name.clone(), listener, socket));
     }
 
-    // The pinned meow-api does not yet expose run_on(), so the controller
-    // cannot retain this pre-bound socket. Preflighting it while all mixed
-    // sockets are already held still catches deterministic port collisions
-    // before the engine is published as running.
-    let api_probe = tokio::net::TcpListener::bind(api_addr)
+    let api_socket = tokio::net::TcpListener::bind(api_addr)
         .await
         .map_err(|e| anyhow::anyhow!("API server bind {api_addr}: {e}"))?;
-    drop(api_probe);
 
-    {
-        let health = Arc::clone(&health);
-        tokio::spawn(async move {
-            let _health_guard = CriticalTaskHealthGuard(health);
-            let result = bound_dns.run().await;
-            match result {
-                Ok(()) => error!("DNS server exited unexpectedly"),
-                Err(e) => error!("DNS server error: {e}"),
-            }
-        });
-    }
+    let listener_health = Arc::new(AtomicBool::new(true));
+
+    // DNS task lives in the same mutable handle the API uses for hot reload.
+    // EngineState health therefore follows replacement listeners as well.
+    let dns_server_handle = Arc::new(RwLock::new(None));
+    let dns_task = tokio::spawn(async move {
+        if let Err(e) = bound_dns.run().await {
+            error!("DNS server error: {e}");
+        } else {
+            error!("DNS server exited unexpectedly");
+        }
+    });
+    *dns_server_handle.write() = Some(DnsServerHandle {
+        listen: dns_addr,
+        task: dns_task,
+        resolver_slot: dns_slot,
+        socket: Some(dns_socket),
+    });
 
     for (name, listener, socket) in bound_listeners {
-        let health = Arc::clone(&health);
+        let health = Arc::clone(&listener_health);
         tokio::spawn(async move {
             let _health_guard = CriticalTaskHealthGuard(health);
             let result = listener.run_on(socket).await;
@@ -329,40 +381,48 @@ pub async fn assemble(
         });
     }
 
-    // REST API server. The /logs broadcast channel is created but not fed by a
-    // tracing layer (Swift reads logs from the file sink, not the WS).
+    // Controller state. NTP reconciliation is intentionally omitted in the
+    // embedded build; all networking/routing/provider/DNS mutation surfaces
+    // needed by BaoLianDeng are wired to their live v0.31 supervisors.
     {
         let (log_tx, _log_rx) = broadcast::channel::<LogMessage>(16);
         let api_server = ApiServer::new(
             tunnel.clone(),
-            api_addr,
+            Some(api_addr),
             secret_for_api,
-            config_path.clone(),
+            cors_for_api,
+            Some(config_path.clone()),
             Arc::clone(&raw_config),
             log_tx,
             Arc::clone(&proxy_providers),
             Arc::clone(&rule_providers),
+            Arc::clone(&rule_provider_refresh),
+            Arc::clone(&proxy_provider_refresh),
             named_for_api,
-            external_ui,
+            external_ui.as_deref(),
+            Arc::clone(&dns_server_handle),
+            config.provider_dialer_registry.clone(),
+            None,
         );
         tokio::spawn(async move {
-            if let Err(e) = api_server.run().await {
+            if let Err(e) = api_server.run_on(api_socket).await {
                 error!("API server error: {e}");
             }
         });
     }
 
     info!(
-        "meow engine started: socks={socks_port} dns={dns_port} controller={controller_addr} \
-         allow_lan={allow_lan} lan_proxy={lan_proxy_port}"
+        "meow engine v0.31.0 started: socks={socks_port} dns={dns_port} controller={api_addr}          allow_lan={allow_lan} lan_proxy={lan_proxy_port}"
     );
 
     Ok(AssembledEngine {
         tunnel,
         socks_port,
         dns_port,
-        controller_addr,
-        health,
+        controller_addr: api_addr.to_string(),
+        listener_health,
+        dns_server: dns_server_handle,
+        proxy_providers,
     })
 }
 
@@ -373,7 +433,9 @@ pub struct AssembledEngine {
     pub socks_port: i32,
     pub dns_port: i32,
     pub controller_addr: String,
-    health: Arc<AtomicBool>,
+    listener_health: Arc<AtomicBool>,
+    dns_server: Arc<RwLock<Option<DnsServerHandle>>>,
+    proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>>,
 }
 
 impl AssembledEngine {
@@ -385,7 +447,9 @@ impl AssembledEngine {
             socks_port: self.socks_port,
             dns_port: self.dns_port,
             controller_addr: self.controller_addr,
-            health: self.health,
+            listener_health: self.listener_health,
+            dns_server: self.dns_server,
+            proxy_providers: self.proxy_providers,
         }
     }
 }
