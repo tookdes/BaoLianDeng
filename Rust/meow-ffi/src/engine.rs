@@ -42,6 +42,17 @@ use tracing::{error, info, warn};
 /// poll (or a `spawn_blocking` job), so stop can never hang the caller.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Marks the data plane unhealthy whenever a critical listener task exits,
+/// including unwinding through a panic. Runtime shutdown may also drop the
+/// guard, which is harmless because the EngineState is being removed anyway.
+struct CriticalTaskHealthGuard(Arc<AtomicBool>);
+
+impl Drop for CriticalTaskHealthGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Live engine instance: one generation of tunnel + listeners + background
 /// tasks, all running on `runtime`. Tear it down with [`EngineState::shutdown`]
 /// — that cancels and awaits everything the generation spawned (accepted
@@ -297,8 +308,8 @@ pub async fn assemble(
     {
         let health = Arc::clone(&health);
         tokio::spawn(async move {
+            let _health_guard = CriticalTaskHealthGuard(health);
             let result = bound_dns.run().await;
-            health.store(false, Ordering::Release);
             match result {
                 Ok(()) => error!("DNS server exited unexpectedly"),
                 Err(e) => error!("DNS server error: {e}"),
@@ -309,8 +320,8 @@ pub async fn assemble(
     for (name, listener, socket) in bound_listeners {
         let health = Arc::clone(&health);
         tokio::spawn(async move {
+            let _health_guard = CriticalTaskHealthGuard(health);
             let result = listener.run_on(socket).await;
-            health.store(false, Ordering::Release);
             match result {
                 Ok(()) => error!("Listener '{name}' exited unexpectedly"),
                 Err(e) => error!("Listener '{name}' error: {e}"),
