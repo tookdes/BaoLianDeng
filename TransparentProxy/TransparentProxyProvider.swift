@@ -14,6 +14,12 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     private var gcTimer: DispatchSourceTimer?
     private var diagnosticTimer: DispatchSourceTimer?
     private var logTrimTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var pathRestartWorkItem: DispatchWorkItem?
+    private var pathMonitorPrimed = false
+    private var slept = false
+    private var proxyStopping = false
+    private var engineRestarting = false
     private var perAppSettings: PerAppProxySettings?
     private var perAppBundleIDSet: Set<String> = []
 
@@ -32,6 +38,14 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     /// concurrent `log()` calls from many Tasks and the periodic trim timer
     /// never interleave their exists-check/open/seek/write/close sequences.
     private let logQueue = DispatchQueue(label: "io.github.baoliandeng.log")
+
+    /// Engine stop/start is destructive and must never overlap with another
+    /// restart or with NetworkExtension teardown.
+    private let engineQueue = DispatchQueue(label: "io.github.baoliandeng.engine")
+
+    /// Path callbacks are debounced on a private serial queue so a Wi-Fi
+    /// handoff that emits several intermediate paths produces one reset.
+    private let pathQueue = DispatchQueue(label: "io.github.baoliandeng.path")
 
     /// Ports the main app picked for this tunnel session, forwarded via
     /// providerConfiguration in setupConfigFromProvider(). Mihomo binds
@@ -154,10 +168,12 @@ class TransparentProxyProvider: NETransparentProxyProvider {
             }
 
             self?.proxyStarted = true
+            self?.proxyStopping = false
             self?.setupLogging()
             self?.startMemoryManagement()
             self?.startDiagnosticLogging()
             self?.startLogTrimming()
+            self?.startPathMonitoring()
             completionHandler(nil)
 
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
@@ -177,11 +193,34 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         logTrimTimer?.cancel()
         logTrimTimer = nil
         stopMemoryManagement()
-        if proxyStarted {
-            BridgeStopProxy()
-            proxyStarted = false
+        stopPathMonitoring()
+
+        engineQueue.async { [weak self] in
+            guard let self = self else {
+                completionHandler()
+                return
+            }
+            self.proxyStopping = true
+            if self.proxyStarted {
+                BridgeStopProxy()
+                self.proxyStarted = false
+            }
+            self.engineRestarting = false
+            completionHandler()
         }
+    }
+
+    override func sleep(completionHandler: @escaping () -> Void) {
+        slept = true
+        log("NetworkExtension entering sleep")
         completionHandler()
+    }
+
+    override func wake() {
+        guard slept else { return }
+        slept = false
+        log("NetworkExtension woke; scheduling engine refresh")
+        scheduleEngineRestart(reason: "wake")
     }
 
     // MARK: - Flow Handling
@@ -372,6 +411,8 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                 break  // Flow closed
             }
 
+            var dnsQueries: [(Data, NWHostEndpoint)] = []
+
             for (index, datagram) in datagrams.enumerated() {
                 guard let endpoint = endpoints[safe: index] else {
                     continue
@@ -383,9 +424,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                 }
 
                 if port == 53 {
-                    await handleDNSQuery(
-                        query: datagram, flow: flow, endpoint: endpoint
-                    )
+                    dnsQueries.append((datagram, endpoint))
                 } else {
                     // Non-DNS UDP: relay directly (bypass mihomo)
                     guard !isBroadcastOrMulticast(endpoint.hostname) else {
@@ -401,8 +440,10 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                         continue
                     }
 
-                    // Lazily create relay on first non-DNS datagram
-                    if relay == nil {
+                    // Lazily create the relay, and replace it if a terminal
+                    // socket error closed it during a network transition.
+                    if relay == nil || relay?.isClosed == true {
+                        relay?.cancel()
                         relay = UDPNATRelay(flow: flow)
                         if let relay = relay {
                             relay.startReceiving()
@@ -411,12 +452,46 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                             log("ERROR: Failed to create UDP NAT relay")
                         }
                     }
-                    relay?.send(
+
+                    if relay?.send(
                         datagram: datagram,
                         toHost: endpoint.hostname,
                         port: port
-                    )
+                    ) == false {
+                        relay?.cancel()
+                        relay = UDPNATRelay(flow: flow)
+                        if let relay = relay {
+                            relay.startReceiving()
+                            log("UDP NAT relay recreated after socket closure")
+                            _ = relay.send(
+                                datagram: datagram,
+                                toHost: endpoint.hostname,
+                                port: port
+                            )
+                        }
+                    }
                 }
+            }
+
+            // DNS queries from one NE UDP flow are independent. Process a
+            // batch concurrently, bounded at eight in flight, so one slow
+            // query cannot head-of-line block the whole batch.
+            await withTaskGroup(of: Void.self) { group in
+                var inFlight = 0
+                for (query, endpoint) in dnsQueries {
+                    if inFlight >= 8 {
+                        _ = await group.next()
+                        inFlight -= 1
+                    }
+                    group.addTask { [weak self, weak flow] in
+                        guard let self = self, let flow = flow else { return }
+                        await self.handleDNSQuery(
+                            query: query, flow: flow, endpoint: endpoint
+                        )
+                    }
+                    inFlight += 1
+                }
+                await group.waitForAll()
             }
         }
     }
@@ -738,15 +813,99 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         )
         timer.schedule(deadline: .now() + 3, repeating: 3)
         timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
             let upload = BridgeGetUploadTraffic()
             let download = BridgeGetDownloadTraffic()
             let running = BridgeIsRunning()
-            self?.log(
+            self.log(
                 "DIAG: running=\(running) upload=\(upload) download=\(download)"
             )
+            if self.proxyStarted && !running {
+                self.scheduleEngineRestart(reason: "data-plane health check failed")
+            }
         }
         timer.resume()
         diagnosticTimer = timer
+    }
+
+    private func restartEngine(reason: String) {
+        engineQueue.async { [weak self] in
+            guard let self = self,
+                  self.proxyStarted,
+                  !self.proxyStopping,
+                  !self.engineRestarting
+            else { return }
+
+            self.engineRestarting = true
+            self.log("ENGINE-RECOVERY: restarting after \(reason)")
+
+            BridgeStopProxy()
+
+            var startError: NSError?
+            BridgeStartWithPorts(
+                Int32(self.socksPort),
+                Int32(self.mihomoDNSPort),
+                self.controllerAddr,
+                self.controllerSecret,
+                &startError
+            )
+
+            if let startError = startError {
+                self.proxyStarted = false
+                self.engineRestarting = false
+                self.log(
+                    "ENGINE-RECOVERY: restart failed: \(startError.localizedDescription)"
+                )
+                self.cancelTunnelWithError(startError)
+                return
+            }
+
+            self.engineRestarting = false
+            self.log("ENGINE-RECOVERY: restart succeeded")
+        }
+    }
+
+    private func scheduleEngineRestart(reason: String) {
+        pathQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pathRestartWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.restartEngine(reason: reason)
+            }
+            self.pathRestartWorkItem = work
+            self.pathQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
+        }
+    }
+
+    private func startPathMonitoring() {
+        guard pathMonitor == nil else { return }
+
+        pathMonitorPrimed = false
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+
+            if !self.pathMonitorPrimed {
+                self.pathMonitorPrimed = true
+                self.log("PATH: initial status=\(path.status)")
+                return
+            }
+
+            self.log("PATH: changed status=\(path.status)")
+            if path.status == .satisfied {
+                self.scheduleEngineRestart(reason: "underlying network path changed")
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathQueue)
+    }
+
+    private func stopPathMonitoring() {
+        pathRestartWorkItem?.cancel()
+        pathRestartWorkItem = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        pathMonitorPrimed = false
     }
 
     /// Trim the log file every 10 minutes, keeping only lines from the last hour.
