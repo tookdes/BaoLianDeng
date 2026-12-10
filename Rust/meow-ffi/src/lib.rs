@@ -396,10 +396,16 @@ fn strip_providers_for_validation(yaml: &str) -> Option<(String, HashSet<String>
             // validation-only stand-in; provider_backed_groups below tells the
             // undefined-target check that the real group is provider-owned.
             let proxies_key = serde_yaml::Value::String("proxies".to_string());
-            let proxies = g
-                .entry(proxies_key)
-                .or_insert_with(|| serde_yaml::Value::Sequence(Vec::new()));
-            if let Some(items) = proxies.as_sequence_mut() {
+            if !g.contains_key(&proxies_key) {
+                g.insert(
+                    proxies_key.clone(),
+                    serde_yaml::Value::Sequence(Vec::new()),
+                );
+            }
+            if let Some(items) = g
+                .get_mut(&proxies_key)
+                .and_then(serde_yaml::Value::as_sequence_mut)
+            {
                 if items.is_empty() {
                     items.push(serde_yaml::Value::String("DIRECT".to_string()));
                 }
