@@ -50,6 +50,12 @@ final class UDPNATRelay {
     private var closed = false  // guarded by `lock`; ensures fds are closed exactly once
     private weak var flow: NEAppProxyUDPFlow?
 
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
     init?(flow: NEAppProxyUDPFlow) {
         self.flow = flow
 
@@ -123,31 +129,43 @@ final class UDPNATRelay {
     }
 
     /// Send a datagram to the destination and record the IP for NAT2 filtering.
-    /// Supports both IPv4 and IPv6 destinations (#73); falls back to a logged
-    /// drop if `host` isn't a parsable IP literal or the IPv6 socket is
-    /// unavailable.
-    func send(datagram: Data, toHost host: String, port: UInt16) {
+    /// The lifecycle lock stays held across sendto() so cancel() cannot close
+    /// the descriptor and let the kernel recycle that fd number underneath us.
+    /// Returns false once the relay has been closed so the owner can replace it.
+    @discardableResult
+    func send(datagram: Data, toHost host: String, port: UInt16) -> Bool {
         var destAddr4 = sockaddr_in()
         destAddr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         destAddr4.sin_family = sa_family_t(AF_INET)
         destAddr4.sin_port = port.bigEndian
 
         if inet_pton(AF_INET, host, &destAddr4.sin_addr) == 1 {
-            recordSentAddress(host)
-            datagram.withUnsafeBytes { buf in
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return false
+            }
+            if sentAddresses.count < Self.maxTrackedAddresses {
+                sentAddresses.add(host)
+            }
+            let sent = datagram.withUnsafeBytes { buf -> Int in
                 withUnsafePointer(to: &destAddr4) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                        let sent = sendto(fd, buf.baseAddress, buf.count, 0,
-                                          sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-                        if sent < 0 {
-                            AppLogger.tunnel.error(
-                                "UDPNATRelay: sendto (v4) failed: \(errno)"
-                            )
-                        }
+                        sendto(
+                            fd, buf.baseAddress, buf.count, 0, sockPtr,
+                            socklen_t(MemoryLayout<sockaddr_in>.size)
+                        )
                     }
                 }
             }
-            return
+            let sendErrno = errno
+            lock.unlock()
+            if sent < 0 {
+                AppLogger.tunnel.error(
+                    "UDPNATRelay: sendto (v4) failed: \(sendErrno)"
+                )
+            }
+            return true
         }
 
         var destAddr6 = sockaddr_in6()
@@ -159,43 +177,42 @@ final class UDPNATRelay {
             AppLogger.tunnel.error(
                 "UDPNATRelay: dropping datagram to unparsable destination \(host, privacy: .public)"
             )
-            return
+            return true
         }
 
         guard let fd6 = fd6 else {
             AppLogger.tunnel.error(
                 "UDPNATRelay: dropping IPv6 destination \(host, privacy: .public) — no IPv6 socket available"
             )
-            return
+            return true
         }
 
-        recordSentAddress(host)
-        datagram.withUnsafeBytes { buf in
-            withUnsafePointer(to: &destAddr6) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    let sent = sendto(fd6, buf.baseAddress, buf.count, 0,
-                                      sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
-                    if sent < 0 {
-                        AppLogger.tunnel.error(
-                            "UDPNATRelay: sendto (v6) failed: \(errno)"
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    /// Record a destination for NAT2 address-restriction filtering, capped
-    /// (#75) so a flow that talks to many distinct peers can't grow this set
-    /// unbounded for the life of the flow. Once the cap is hit, further new
-    /// peers simply won't pass the inbound filter — acceptable versus
-    /// unbounded memory growth for what should be a rare, chatty-flow case.
-    private func recordSentAddress(_ host: String) {
         lock.lock()
+        if closed {
+            lock.unlock()
+            return false
+        }
         if sentAddresses.count < Self.maxTrackedAddresses {
             sentAddresses.add(host)
         }
+        let sent = datagram.withUnsafeBytes { buf -> Int in
+            withUnsafePointer(to: &destAddr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    sendto(
+                        fd6, buf.baseAddress, buf.count, 0, sockPtr,
+                        socklen_t(MemoryLayout<sockaddr_in6>.size)
+                    )
+                }
+            }
+        }
+        let sendErrno = errno
         lock.unlock()
+        if sent < 0 {
+            AppLogger.tunnel.error(
+                "UDPNATRelay: sendto (v6) failed: \(sendErrno)"
+            )
+        }
+        return true
     }
 
     /// Start the GCD read sources (IPv4 and, if available, IPv6) to receive
