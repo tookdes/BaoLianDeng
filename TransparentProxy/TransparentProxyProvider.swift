@@ -824,7 +824,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                 "DIAG: running=\(running) upload=\(upload) download=\(download)"
             )
             if self.proxyStarted && !running {
-                self.scheduleEngineRestart(reason: "data-plane health check failed")
+                self.restartEngine(reason: "data-plane health check failed")
             }
         }
         timer.resume()
