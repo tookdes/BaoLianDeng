@@ -253,11 +253,11 @@ pub async fn assemble(
     let rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>> =
         Arc::new(RwLock::new(config.rule_providers));
 
+    // Create the supervisors now because the API owns shared handles to them,
+    // but do not start their network work until routing is published and all
+    // critical local endpoints have bound successfully.
     let rule_provider_refresh = Arc::new(RuleProviderRefreshSupervisor::default());
-    rule_provider_refresh.reconcile(&rule_providers);
     let proxy_provider_refresh = Arc::new(ProxyProviderRefreshSupervisor::default());
-    proxy_provider_refresh.reconcile(&proxy_providers, config.raw.proxy_providers.as_ref());
-    config.dropped_providers.record();
 
     let named_for_api = config.listeners.named.clone();
     let secret_for_api = config.api.secret.clone();
@@ -308,10 +308,6 @@ pub async fn assemble(
     }
     tunnel.reconcile_health_checks(&health_specs);
 
-    // Any provider the bounded startup loader deferred can now resolve its
-    // dialer-proxy names against the installed route table.
-    meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
-
     let sniffer = Arc::new(SnifferRuntime::new(config.sniffer));
     let auth = config.auth;
 
@@ -349,6 +345,16 @@ pub async fn assemble(
     let api_socket = tokio::net::TcpListener::bind(api_addr)
         .await
         .map_err(|e| anyhow::anyhow!("API server bind {api_addr}: {e}"))?;
+
+    // At this point the candidate is genuinely startable: routing is live and
+    // every critical local endpoint is bound. Only now publish provider
+    // failures and start refresh/deferred-fetch work. This mirrors meow-app's
+    // "commit, then supervise" lifecycle and avoids a first fetch racing an
+    // empty dialer registry.
+    rule_provider_refresh.reconcile(&rule_providers);
+    config.dropped_providers.record();
+    proxy_provider_refresh.reconcile(&proxy_providers, config.raw.proxy_providers.as_ref());
+    meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
     let listener_health = Arc::new(AtomicBool::new(true));
 
